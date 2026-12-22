@@ -11,7 +11,7 @@ import json
 import os
 
 from .base import Plugin, PluginContext, PluginResult, FindingData
-from .web import web_endpoints
+from .web import host_of, web_endpoints
 
 
 class Wafw00fPlugin(Plugin):
@@ -63,17 +63,7 @@ class Wafw00fPlugin(Plugin):
                 detail=f"url={url} firewall={firewall} manufacturer={vendor}",
                 severity="info",
                 source_tool="wafw00f",
-                asset_ip=_host_of(url),
+                asset_ip=host_of(url),
             ))
         ctx.log(f"wafw00f: {len(result.findings)} WAF(s) detected")
         return result
-
-
-def _host_of(url: str) -> str:
-    """Pull the bare host out of scheme://host:port so the finding keys to an
-    Asset.ip (which is how the per-host view groups it)."""
-    rest = url.split("://", 1)[-1]
-    host = rest.split("/", 1)[0]
-    if host.startswith("[") and "]" in host:        # [ipv6]:port
-        return host[1:host.index("]")]
-    return host.rsplit(":", 1)[0] if ":" in host else host

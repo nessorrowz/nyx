@@ -52,6 +52,9 @@ class FindingData:
 class PluginResult:
     assets: list[AssetData] = field(default_factory=list)
     findings: list[FindingData] = field(default_factory=list)
+    # Hostnames discovered but not resolved to an IP yet (subfinder). A resolver
+    # plugin (dnsx) turns them into assets; the channel keeps the two decoupled.
+    hostnames: list[str] = field(default_factory=list)
 
 
 @dataclass
@@ -62,6 +65,8 @@ class PluginContext:
     # Assets discovered by earlier plugins in the pipeline, so later plugins
     # (web, tls, smb...) can dispatch on open services.
     assets: list[AssetData] = field(default_factory=list)
+    # Hostnames handed forward by earlier plugins that still need resolving.
+    hostnames: list[str] = field(default_factory=list)
     log: Callable[[str], None] = lambda msg: None
 
 
@@ -100,12 +105,19 @@ class Plugin(ABC):
 
     async def _exec(self, *cmd: str, timeout: int = 1800) -> tuple[int, str, str]:
         """Run a subprocess without blocking the event loop."""
-        proc = await asyncio.create_subprocess_exec(
-            *cmd,
-            stdin=asyncio.subprocess.DEVNULL,   # a tool must never block on stdin
-            stdout=asyncio.subprocess.PIPE,
-            stderr=asyncio.subprocess.PIPE,
-        )
+        try:
+            proc = await asyncio.create_subprocess_exec(
+                *cmd,
+                stdin=asyncio.subprocess.DEVNULL,   # a tool must never block on stdin
+                stdout=asyncio.subprocess.PIPE,
+                stderr=asyncio.subprocess.PIPE,
+            )
+        except NotImplementedError as exc:
+            # Windows + uvicorn --reload selects an event loop with no subprocess
+            # support; without this message the step would fail with an empty error.
+            raise RuntimeError(
+                "cannot spawn subprocesses on this event loop (on Windows, start "
+                "the console without --reload)") from exc
         try:
             out, err = await asyncio.wait_for(proc.communicate(), timeout=timeout)
         except asyncio.TimeoutError:

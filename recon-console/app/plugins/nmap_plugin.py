@@ -1,9 +1,10 @@
 """Nmap: discovery + service/version detection.
 
 Flags scale with the chosen profile so a /24 in 'discovery' mode doesn't turn
-into a full -sV sweep. The wide-then-deep idea (fast sweep, then depth only on
-open ports) lives inside nmap here; at larger scale you'd front this with
-masscan/naabu and feed the open ports back in.
+flags scale with the chosen profile. The wide-then-deep idea is split across
+plugins: naabu runs first as a fast connect sweep and hands the live hosts
+forward; for a CIDR target nmap then scans only those hosts instead of the whole
+range, and discovered subdomain IPs are added as extra targets.
 
 Depth is pulled out of the XML, not left on the floor:
   - os_guess falls back to the service CPE / extrainfo when -O is unavailable
@@ -13,10 +14,12 @@ Depth is pulled out of the XML, not left on the floor:
     high-signal, the rest are informational banners worth recording.
 """
 from __future__ import annotations
+import ipaddress
 import os
 import xml.etree.ElementTree as ET
 
 from .base import Plugin, PluginContext, PluginResult, AssetData, ServiceData, FindingData
+from .targets import discovered_hosts
 
 # -Pn: treat hosts as up without ICMP. Internal ranges routinely block ping, so
 # a host-discovery probe would skip live boxes; authorized internal testing
@@ -50,7 +53,11 @@ class NmapPlugin(Plugin):
     async def run(self, ctx: PluginContext) -> PluginResult:
         flags = PROFILE_FLAGS.get(ctx.profile, PROFILE_FLAGS["standard"])
         xml_path = os.path.join(ctx.workdir, "nmap.xml")
-        cmd = ["nmap", *flags, "-oX", xml_path, ctx.target]
+        targets = self._targets(ctx)
+        if len(targets) > 1:
+            ctx.log(f"nmap: scanning {len(targets)} host(s) discovered earlier")
+        spec = self._target_spec(targets, ctx.workdir)
+        cmd = ["nmap", *flags, "-oX", xml_path, *spec]
         ctx.log(f"nmap: {' '.join(cmd)}")
 
         rc, out, err = await self._exec(*cmd, timeout=3600)
@@ -60,7 +67,7 @@ class NmapPlugin(Plugin):
                 and ("-O" in flags or "--osscan-guess" in flags)):
             ctx.log("nmap: OS detection needs root privilege; retrying without -O")
             flags = [f for f in flags if f not in ("-O", "--osscan-guess")]
-            cmd = ["nmap", *flags, "-oX", xml_path, ctx.target]
+            cmd = ["nmap", *flags, "-oX", xml_path, *spec]
             rc, out, err = await self._exec(*cmd, timeout=3600)
         if rc != 0 and not os.path.exists(xml_path):
             ctx.log(f"nmap failed (rc={rc}): {err.strip()[:300]}")
@@ -78,6 +85,44 @@ class NmapPlugin(Plugin):
                 f"{sum(len(a.services) for a in assets)} open service(s), "
                 f"{len(findings)} script finding(s)")
         return PluginResult(assets=assets, findings=findings)
+
+    @staticmethod
+    def _targets(ctx: PluginContext) -> list[str]:
+        """Hosts to scan: the target plus hosts discovered by earlier plugins.
+
+        For a CIDR target, live hosts found by naabu replace the whole range so
+        the slow service-detection pass only runs on those (falling back to the
+        range when nothing was found). For a hostname or IP target, discovered
+        IPs (resolved subdomains, naabu hosts) are added as extra targets and
+        are filtered through the scope allowlist in discovered_hosts().
+        """
+        discovered = discovered_hosts(ctx)
+        try:
+            network = ipaddress.ip_network(ctx.target, strict=False)
+        except ValueError:
+            network = None
+        if network is not None:
+            inside = []
+            for ip in discovered:
+                try:
+                    if ipaddress.ip_address(ip) in network:
+                        inside.append(ip)
+                except (ValueError, TypeError):
+                    continue
+            return inside or [ctx.target]
+        return [ctx.target, *discovered]
+
+    @staticmethod
+    def _target_spec(targets: list[str], workdir: str) -> list[str]:
+        """nmap target arguments: the target itself, or a list file for many
+        hosts (a discovered-host list can be too long for the command line)."""
+        if len(targets) == 1:
+            return targets
+        list_path = os.path.join(workdir, "nmap_targets.txt")
+        with open(list_path, "w", encoding="utf-8") as fh:
+            fh.write("\n".join(targets) + "\n")
+        return ["-iL", list_path]
+
 
     @staticmethod
     def _parse(xml_path: str, ctx: PluginContext) -> list[AssetData]:

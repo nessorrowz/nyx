@@ -10,9 +10,7 @@ import os
 import shutil
 
 from .base import Plugin, PluginContext, PluginResult, FindingData
-
-TLS_PORTS = {443, 8443, 993, 995, 465, 990, 636, 989}
-TLS_NAMES = {"https", "ssl", "tls", "imaps", "pop3s", "smtps", "ldaps"}
+from .tls import tls_targets
 
 # testssl severity string -> our scale. FATAL is a scan failure (missing
 # dependency, unreachable host); surfacing it as high stops a broken run from
@@ -56,20 +54,12 @@ class TestsslPlugin(Plugin):
             return False
         return True
 
-    def _tls_targets(self, ctx: PluginContext) -> list[tuple[str, int]]:
-        targets = []
-        for asset in ctx.assets:
-            for s in asset.services:
-                if s.port in TLS_PORTS or s.name in TLS_NAMES:
-                    targets.append((asset.ip, s.port))
-        return targets
-
     def should_run(self, ctx: PluginContext) -> bool:
-        return bool(self._tls_targets(ctx))
+        return bool(tls_targets(ctx))
 
     async def run(self, ctx: PluginContext) -> PluginResult:
         result = PluginResult()
-        for ip, port in self._tls_targets(ctx):
+        for ip, port in tls_targets(ctx):
             # Brackets keep IPv6 unambiguous for testssl; the finding still
             # records the bare address.
             host = f"[{ip}]" if ":" in ip else ip

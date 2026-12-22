@@ -16,6 +16,7 @@ that to a 400.
 from __future__ import annotations
 
 import ipaddress
+import os
 import re
 from urllib.parse import urlsplit
 
@@ -83,6 +84,11 @@ def parse_allowlist(raw: str | None) -> list[str]:
     return [e.strip() for e in raw.replace("\n", ",").split(",") if e.strip()]
 
 
+def current_allowlist() -> list[str]:
+    """The process-wide allowlist from RECON_SCOPE. Read per call so an operator
+    can tighten scope without a restart."""
+    return parse_allowlist(os.environ.get("RECON_SCOPE"))
+
 def enforce_scope(target: str, allowlist: list[str]) -> None:
     """Hard scope gate: reject a (already-normalized) target not inside the
     approved set. An empty allowlist allows everything (the checkbox gate still
@@ -118,3 +124,29 @@ def _as_network(value: str):
         return ipaddress.ip_network(value, strict=False)
     except ValueError:
         return None
+
+
+def is_hostname_target(target: str) -> bool:
+    """True when a normalised target is a hostname rather than an IP or CIDR."""
+    return _as_network(target) is None
+
+
+def asset_in_scope(ip: str, hostname: str, allowlist: list[str]) -> bool:
+    """Whether a host discovered from a scan target may itself be scanned.
+
+    An empty allowlist allows everything (the target already passed the
+    checkbox gate). Otherwise the host is in scope if its IP falls inside an
+    allowed CIDR, or - for a hostname discovered under a domain target - its
+    name is within an allowed domain.
+    """
+    if not allowlist:
+        return True
+    for candidate in (ip, hostname):
+        if not candidate:
+            continue
+        try:
+            enforce_scope(candidate, allowlist)
+            return True
+        except ValueError:
+            continue
+    return False

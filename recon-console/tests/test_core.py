@@ -295,10 +295,10 @@ class PipelineTest(unittest.TestCase):
 
 class Wafw00fTest(unittest.TestCase):
     def test_host_of_strips_scheme_port_and_brackets(self):
-        from app.plugins.wafw00f_plugin import _host_of
-        self.assertEqual(_host_of("https://10.0.0.5:8443/app"), "10.0.0.5")
-        self.assertEqual(_host_of("http://[::1]:80"), "::1")
-        self.assertEqual(_host_of("http://host.example"), "host.example")
+        from app.plugins.web import host_of
+        self.assertEqual(host_of("https://10.0.0.5:8443/app"), "10.0.0.5")
+        self.assertEqual(host_of("http://[::1]:80"), "::1")
+        self.assertEqual(host_of("http://host.example"), "host.example")
 
     def test_parse_keeps_detected_wafs_and_drops_none(self):
         from app.plugins.wafw00f_plugin import Wafw00fPlugin
@@ -350,13 +350,14 @@ class RegistryTest(unittest.TestCase):
     def test_unknown_modules_are_ignored(self):
         self.assertEqual(registry.select("custom", "standard", ["nope"]), [])
 
-    def test_full_profile_discovery_is_nmap_only(self):
-        self.assertEqual([p.name for p in registry.select("full", "discovery", [])], ["nmap"])
+    def test_full_profile_discovery_is_discovery_plugins_plus_nmap(self):
+        self.assertEqual([p.name for p in registry.select("full", "discovery", [])],
+                         ["subfinder", "dnsx", "naabu", "nmap"])
 
     def test_standard_pipeline_runs_web_plugins_after_nmap(self):
         names = [p.name for p in registry.select("full", "standard", [])]
-        self.assertEqual(names, ["nmap", "httpx", "wafw00f", "testssl.sh"])
-
+        self.assertEqual(names, ["subfinder", "dnsx", "naabu", "nmap", "httpx",
+                                 "wafw00f", "tlsx", "testssl.sh", "katana"])
 
 class ScanGateTest(unittest.TestCase):
     """The gates live in create_scan, not only in the UI."""
@@ -405,5 +406,393 @@ class ScanGateTest(unittest.TestCase):
         self.assertIsNone(err)
         with get_session() as s:
             self.assertEqual(s.get(ScanJob, created["id"]).profile, "standard")
+class WebTlsHeuristicTest(unittest.TestCase):
+    def test_web_endpoints_dedupes_and_brackets_ipv6(self):
+        from app.plugins.web import web_endpoints
+        ctx = PluginContext(target="x", profile="standard", workdir=".", assets=[
+            AssetData(ip="10.0.0.5", services=[ServiceData(port=80, name="http")]),
+            AssetData(ip="10.0.0.5", services=[
+                ServiceData(port=80, name="http"),
+                ServiceData(port=8443, name="https")]),
+            AssetData(ip="::1", services=[ServiceData(port=80, name="http")]),
+        ])
+        self.assertEqual(web_endpoints(ctx), [
+            "http://10.0.0.5:80", "https://10.0.0.5:8443", "http://[::1]:80"])
+
+    def test_tls_targets_dedupes(self):
+        from app.plugins.tls import tls_targets
+        ctx = PluginContext(target="x", profile="standard", workdir=".", assets=[
+            AssetData(ip="10.0.0.5", services=[ServiceData(port=443, name="https")]),
+            AssetData(ip="10.0.0.5", services=[
+                ServiceData(port=443, name="https"),
+                ServiceData(port=22, name="ssh")]),
+        ])
+        self.assertEqual(tls_targets(ctx), [("10.0.0.5", 443)])
+
+
+class SubfinderTest(unittest.TestCase):
+    def _ctx(self, target="example.com"):
+        return PluginContext(target=target, profile="standard", workdir=tempfile.mkdtemp())
+
+    def test_runs_only_for_domain_targets(self):
+        from app.plugins.subfinder_plugin import SubfinderPlugin
+        plugin = SubfinderPlugin()
+        self.assertTrue(plugin.should_run(self._ctx("example.com")))
+        for target in ("127.0.0.1", "10.0.0.0/24", "localhost"):
+            self.assertFalse(plugin.should_run(self._ctx(target)), target)
+
+    def test_parse_feeds_hostnames_and_findings(self):
+        from app.plugins.subfinder_plugin import SubfinderPlugin
+        plugin = SubfinderPlugin()
+
+        async def fake_exec(*cmd, timeout=240):
+            return 0, "\n".join([
+                json.dumps({"host": "www.example.com", "source": "crtsh"}),
+                json.dumps({"host": "WWW.example.com", "source": "other"}),
+                json.dumps({"host": "dev.example.com", "source": "anubis"}),
+                "not json",
+            ]), ""
+
+        plugin._exec = fake_exec
+        result = asyncio.run(plugin.run(self._ctx()))
+        self.assertEqual(result.hostnames, ["www.example.com", "dev.example.com"])
+        titles = [f.title for f in result.findings]
+        self.assertIn("Subdomain: www.example.com", titles)
+        self.assertIn("Subdomain: dev.example.com", titles)
+        self.assertTrue(all(f.source_tool == "subfinder" and f.severity == "info"
+                            for f in result.findings))
+
+    def test_caps_hostnames_and_notes_truncation(self):
+        import app.plugins.subfinder_plugin as sf
+        old = sf.MAX_HOSTNAMES
+        sf.MAX_HOSTNAMES = 2
+        try:
+            plugin = sf.SubfinderPlugin()
+
+            async def fake_exec(*cmd, timeout=240):
+                return 0, "\n".join(json.dumps({"host": f"h{i}.example.com"})
+                                     for i in range(5)), ""
+
+            plugin._exec = fake_exec
+            result = asyncio.run(plugin.run(self._ctx()))
+        finally:
+            sf.MAX_HOSTNAMES = old
+        self.assertEqual(len(result.hostnames), 2)
+        self.assertEqual(len(result.findings), 3)     # 2 subdomains + truncation note
+        self.assertIn("truncated", result.findings[-1].title.lower())
+
+
+class DnsxTest(unittest.TestCase):
+    def test_runs_on_target_or_channel_hostnames(self):
+        from app.plugins.dnsx_plugin import DnsxPlugin
+        plugin = DnsxPlugin()
+        ip_only = PluginContext(target="10.0.0.5", profile="standard", workdir=".")
+        with_names = PluginContext(target="10.0.0.5", profile="standard", workdir=".",
+                                   hostnames=["a.example.com"])
+        domain = PluginContext(target="example.com", profile="standard", workdir=".")
+        self.assertFalse(plugin.should_run(ip_only))
+        self.assertTrue(plugin.should_run(with_names))
+        self.assertTrue(plugin.should_run(domain))
+
+    def test_parse_makes_assets_for_resolved_names(self):
+        from app.plugins.dnsx_plugin import DnsxPlugin
+        plugin = DnsxPlugin()
+        seen = {}
+
+        async def fake_exec(*cmd, timeout=300):
+            list_path = cmd[cmd.index("-l") + 1]
+            with open(list_path, encoding="utf-8") as fh:
+                seen["hosts"] = fh.read().split()
+            return 0, "\n".join([
+                json.dumps({"host": "www.example.com", "a": ["10.0.0.5", "10.0.0.6"],
+                            "cname": ["edge.example.net"]}),
+                json.dumps({"host": "v6.example.com", "aaaa": ["2001:db8::1"]}),
+                json.dumps({"host": "dead.example.com", "a": []}),
+            ]), ""
+
+        plugin._exec = fake_exec
+        ctx = PluginContext(target="example.com", profile="standard",
+                            workdir=tempfile.mkdtemp(),
+                            hostnames=["www.example.com", "v6.example.com"])
+        result = asyncio.run(plugin.run(ctx))
+        self.assertEqual(seen["hosts"], ["example.com", "www.example.com", "v6.example.com"])
+        self.assertEqual([(a.ip, a.hostname, a.status) for a in result.assets], [
+            ("10.0.0.5", "www.example.com", "resolved"),
+            ("10.0.0.6", "www.example.com", "resolved"),
+            ("2001:db8::1", "v6.example.com", "resolved"),
+        ])
+        by_title = {f.title: f for f in result.findings}
+        self.assertIn("Host resolves: www.example.com", by_title)
+        self.assertIn("cname=edge.example.net", by_title["Host resolves: www.example.com"].detail)
+        self.assertEqual(by_title["Host resolves: www.example.com"].asset_ip, "10.0.0.5")
+        self.assertEqual(len(result.findings), 2)     # dead name is not a finding
+
+
+class NaabuTest(unittest.TestCase):
+    def test_parse_groups_ports_by_host(self):
+        from app.plugins.naabu_plugin import NaabuPlugin
+        plugin = NaabuPlugin()
+        cmds = {}
+
+        async def fake_exec(*cmd, timeout=3600):
+            cmds["cmd"] = cmd
+            return 0, "\n".join([
+                json.dumps({"ip": "10.0.0.5", "port": 80, "protocol": "tcp"}),
+                json.dumps({"ip": "10.0.0.5", "port": 443, "protocol": "tcp"}),
+                json.dumps({"ip": "10.0.0.5", "port": 80, "protocol": "tcp"}),
+                json.dumps({"ip": "10.0.0.6", "port": 22, "protocol": "tcp"}),
+                "garbage",
+            ]), ""
+
+        plugin._exec = fake_exec
+        ctx = PluginContext(target="10.0.0.0/24", profile="discovery",
+                            workdir=tempfile.mkdtemp())
+        result = asyncio.run(plugin.run(ctx))
+        self.assertEqual([(a.ip, [s.port for s in a.services]) for a in result.assets],
+                         [("10.0.0.5", [80, 443]), ("10.0.0.6", [22])])
+        cmd = cmds["cmd"]
+        self.assertEqual(cmd[cmd.index("-s") + 1], "connect")
+        self.assertEqual(cmd[cmd.index("-top-ports") + 1], "100")
+        self.assertEqual(cmd[cmd.index("-host") + 1], "10.0.0.0/24")
+        self.assertIn("-Pn", cmd)
+
+
+class TlsxTest(unittest.TestCase):
+    def test_only_runs_with_a_tls_service(self):
+        from app.plugins.tlsx_plugin import TlsxPlugin
+        plugin = TlsxPlugin()
+        ssh = PluginContext(target="x", profile="standard", workdir=".", assets=[
+            AssetData(ip="10.0.0.5", services=[ServiceData(port=22, name="ssh")])])
+        tls = PluginContext(target="x", profile="standard", workdir=".", assets=[
+            AssetData(ip="10.0.0.5", services=[ServiceData(port=8443)])])
+        self.assertFalse(plugin.should_run(ssh))
+        self.assertTrue(plugin.should_run(tls))
+
+    def test_cert_severity_by_expiry(self):
+        from datetime import datetime, timedelta, timezone
+        from app.plugins.tlsx_plugin import cert_severity
+        now = datetime.now(timezone.utc)
+        fmt = lambda d: d.strftime("%Y-%m-%dT%H:%M:%SZ")
+        self.assertEqual(cert_severity(fmt(now - timedelta(days=1))), ("medium", "expired"))
+        self.assertEqual(cert_severity(fmt(now + timedelta(days=5))), ("low", "expires soon"))
+        self.assertEqual(cert_severity(fmt(now + timedelta(days=365))), ("info", ""))
+        self.assertEqual(cert_severity(""), ("info", ""))
+
+    def test_parse_maps_certificate_to_finding(self):
+        from datetime import datetime, timedelta, timezone
+        from app.plugins.tlsx_plugin import TlsxPlugin
+        plugin = TlsxPlugin()
+        now = datetime.now(timezone.utc)
+        future = (now + timedelta(days=200)).strftime("%Y-%m-%dT%H:%M:%SZ")
+        past = (now - timedelta(days=1)).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+        async def fake_exec(*cmd, timeout=300):
+            return 0, "\n".join([
+                json.dumps({"host": "10.0.0.5", "ip": "10.0.0.5", "port": "443",
+                            "probe_status": True, "tls_version": "tls13",
+                            "cipher": "TLS_AES_256_GCM_SHA384", "self_signed": False,
+                            "subject_cn": "web.example.com",
+                            "subject_an": ["web.example.com", "alt.example.com"],
+                            "issuer_cn": "Example CA", "not_after": future}),
+                json.dumps({"host": "10.0.0.6", "ip": "10.0.0.6", "port": "8443",
+                            "probe_status": True, "subject_cn": "old.example.com",
+                            "not_after": past}),
+                json.dumps({"host": "10.0.0.7", "ip": "10.0.0.7", "port": "443",
+                            "probe_status": False}),
+            ]), ""
+
+        plugin._exec = fake_exec
+        ctx = PluginContext(target="10.0.0.5", profile="standard",
+                            workdir=tempfile.mkdtemp(), assets=[
+                                AssetData(ip="10.0.0.5", services=[ServiceData(port=443)])])
+        result = asyncio.run(plugin.run(ctx))
+        self.assertEqual(len(result.findings), 2)
+        good, expired = result.findings
+        self.assertEqual((good.source_tool, good.asset_ip, good.severity),
+                         ("tlsx", "10.0.0.5", "info"))
+        self.assertIn("web.example.com", good.title)
+        self.assertIn("alt.example.com", good.detail)
+        self.assertEqual(expired.severity, "medium")
+        self.assertIn("expired", expired.title)
+
+
+class KatanaTest(unittest.TestCase):
+    def test_only_runs_with_a_web_endpoint(self):
+        from app.plugins.katana_plugin import KatanaPlugin
+        plugin = KatanaPlugin()
+        ssh = PluginContext(target="x", profile="standard", workdir=".", assets=[
+            AssetData(ip="10.0.0.5", services=[ServiceData(port=22, name="ssh")])])
+        web = PluginContext(target="x", profile="standard", workdir=".", assets=[
+            AssetData(ip="10.0.0.5", services=[ServiceData(port=80, name="http")])])
+        self.assertFalse(plugin.should_run(ssh))
+        self.assertTrue(plugin.should_run(web))
+
+    def test_parse_makes_one_finding_per_endpoint(self):
+        from app.plugins.katana_plugin import KatanaPlugin
+        plugin = KatanaPlugin()
+
+        seen = {}
+
+        async def fake_exec(*cmd, timeout=180):
+            seen["cmd"] = list(cmd)
+            return 0, "\n".join([
+                json.dumps({"request": {"method": "GET", "endpoint": "http://10.0.0.5:80/"},
+                            "response": {"status_code": 200}}),
+                json.dumps({"request": {"method": "GET",
+                                        "endpoint": "http://10.0.0.5:80/admin",
+                                        "source": "http://10.0.0.5:80/"},
+                            "response": {"status_code": 302}}),
+                json.dumps({"request": {"method": "GET",
+                                        "endpoint": "http://10.0.0.5:80/admin",
+                                        "source": "http://10.0.0.5:80/"},
+                            "response": {"status_code": 302}}),
+                "garbage",
+            ]), ""
+
+        plugin._exec = fake_exec
+        ctx = PluginContext(target="10.0.0.5", profile="standard",
+                            workdir=tempfile.mkdtemp(), assets=[
+                                AssetData(ip="10.0.0.5", services=[ServiceData(port=80, name="http")])])
+        result = asyncio.run(plugin.run(ctx))
+        self.assertIn("-j", seen["cmd"])
+        self.assertNotIn("-json", seen["cmd"])
+        self.assertEqual(len(result.findings), 2)
+        admin = next(f for f in result.findings if f.title.endswith("/admin"))
+        self.assertEqual((admin.asset_ip, admin.source_tool), ("10.0.0.5", "katana"))
+        self.assertIn("status=302", admin.detail)
+
+    def test_caps_endpoints(self):
+        import app.plugins.katana_plugin as kt
+        old = kt.MAX_FINDINGS
+        kt.MAX_FINDINGS = 1
+        try:
+            plugin = kt.KatanaPlugin()
+
+            async def fake_exec(*cmd, timeout=180):
+                return 0, "\n".join(
+                    json.dumps({"request": {"method": "GET",
+                                            "endpoint": f"http://10.0.0.5:80/{i}"},
+                                "response": {"status_code": 200}}) for i in range(4)), ""
+
+            plugin._exec = fake_exec
+            ctx = PluginContext(target="10.0.0.5", profile="standard",
+                                workdir=tempfile.mkdtemp(), assets=[
+                                    AssetData(ip="10.0.0.5",
+                                              services=[ServiceData(port=80, name="http")])])
+            result = asyncio.run(plugin.run(ctx))
+        finally:
+            kt.MAX_FINDINGS = old
+        self.assertEqual(len(result.findings), 2)     # 1 kept + truncation note
+        self.assertIn("truncated", result.findings[-1].title.lower())
+
+
+class NmapTargetsTest(unittest.TestCase):
+    def _ctx(self, target, assets=()):
+        return PluginContext(target=target, profile="standard", workdir=".",
+                             assets=list(assets))
+
+    def test_single_target_without_prior_results(self):
+        self.assertEqual(NmapPlugin._targets(self._ctx("10.0.0.5")), ["10.0.0.5"])
+        self.assertEqual(NmapPlugin._targets(self._ctx("10.0.0.0/24")), ["10.0.0.0/24"])
+
+    def test_cidr_uses_naabu_live_hosts(self):
+        assets = [AssetData(ip="10.0.0.5"), AssetData(ip="10.0.0.9")]
+        self.assertEqual(NmapPlugin._targets(self._ctx("10.0.0.0/24", assets)),
+                         ["10.0.0.5", "10.0.0.9"])
+
+    def test_hostname_target_adds_resolved_ips(self):
+        assets = [AssetData(ip="10.0.0.5", hostname="www.example.com", status="resolved"),
+                  AssetData(ip="93.184.216.34", hostname="example.com", status="resolved")]
+        # the asset for the target hostname itself is skipped (nmap scans the name)
+        self.assertEqual(NmapPlugin._targets(self._ctx("example.com", assets)),
+                         ["example.com", "10.0.0.5"])
+
+    def test_out_of_scope_discovered_host_is_skipped(self):
+        old = os.environ.get("RECON_SCOPE")
+        os.environ["RECON_SCOPE"] = "example.com,10.0.0.0/24"
+        try:
+            assets = [AssetData(ip="10.0.0.5", hostname="www.example.com"),
+                      AssetData(ip="93.184.216.34", hostname="other.example.org"),
+                      AssetData(ip="10.0.0.7")]
+            self.assertEqual(NmapPlugin._targets(self._ctx("example.com", assets)),
+                             ["example.com", "10.0.0.5", "10.0.0.7"])
+        finally:
+            if old is None:
+                os.environ.pop("RECON_SCOPE", None)
+            else:
+                os.environ["RECON_SCOPE"] = old
+
+    def test_target_spec_uses_list_file_for_many_targets(self):
+        wd = tempfile.mkdtemp()
+        self.assertEqual(NmapPlugin._target_spec(["10.0.0.5"], wd), ["10.0.0.5"])
+        spec = NmapPlugin._target_spec(["example.com", "10.0.0.5"], wd)
+        self.assertEqual(spec[0], "-iL")
+        with open(spec[1], encoding="utf-8") as fh:
+            self.assertEqual(fh.read().split(), ["example.com", "10.0.0.5"])
+
+
+class PipelineChannelTest(unittest.TestCase):
+    def _run(self, plugins):
+        job_id = _new_job()
+        original = registry.select
+        registry.select = lambda mode, profile, modules: plugins
+        try:
+            asyncio.run(jobs._run_job(job_id))
+        finally:
+            registry.select = original
+        return job_id
+
+    def test_hostnames_channel_feeds_the_next_plugin(self):
+        seen = {}
+
+        class Producer(Plugin):
+            name = "producer"
+            binary = "python"
+
+            async def run(self, ctx):
+                return PluginResult(hostnames=["www.example.com", "dev.example.com"])
+
+        class Consumer(Plugin):
+            name = "consumer"
+            binary = "python"
+
+            async def run(self, ctx):
+                seen["hostnames"] = list(ctx.hostnames)
+                return PluginResult()
+
+        self._run([Producer(), Consumer()])
+        self.assertEqual(seen["hostnames"], ["www.example.com", "dev.example.com"])
+
+    def test_persist_enriches_services_from_a_later_plugin(self):
+        class FastPorts(Plugin):
+            name = "fast"
+            binary = "python"
+
+            async def run(self, ctx):
+                return PluginResult(assets=[AssetData(
+                    ip="10.9.9.9", status="resolved",
+                    services=[ServiceData(port=80)])])
+
+        class DeepPorts(Plugin):
+            name = "deep"
+            binary = "python"
+
+            async def run(self, ctx):
+                return PluginResult(assets=[AssetData(
+                    ip="10.9.9.9", services=[ServiceData(
+                        port=80, name="http", product="nginx", version="1.25")])])
+
+        job_id = self._run([FastPorts(), DeepPorts()])
+        with get_session() as s:
+            assets = s.exec(select(Asset).where(Asset.scan_job_id == job_id)).all()
+            svcs = s.exec(select(Service).where(Service.asset_id == assets[0].id)).all()
+        self.assertEqual(len(assets), 1)
+        self.assertEqual(assets[0].status, "up")      # resolved -> up on confirmation
+        self.assertEqual(len(svcs), 1)                 # not duplicated
+        self.assertEqual((svcs[0].name, svcs[0].product, svcs[0].version),
+                         ("http", "nginx", "1.25"))
+
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -11,7 +11,6 @@ Endpoints map 1:1 to the console screens:
 from __future__ import annotations
 import asyncio
 import json
-import os
 from contextlib import asynccontextmanager
 from pathlib import Path
 
@@ -26,15 +25,9 @@ from app.db import init_db, get_session
 from app.models import Project, ScanJob, Asset, Service, Finding
 from app.plugins import registry
 from app import jobs
-from app.validation import normalize_target, parse_allowlist, enforce_scope
+from app.validation import normalize_target, current_allowlist, enforce_scope
 
 STATIC = Path(__file__).resolve().parent.parent / "static"
-
-# Hard scope allowlist (CIDRs and/or domains, comma-separated). Deny-by-default
-# when set; empty means the checkbox gate alone applies. Read per-request so an
-# operator can tighten scope without a restart.
-def _allowlist() -> list[str]:
-    return parse_allowlist(os.environ.get("RECON_SCOPE"))
 
 
 @asynccontextmanager
@@ -70,7 +63,8 @@ class ScanIn(BaseModel):
 def list_tools():
     cat = registry.catalog()
     online = sum(1 for t in cat if t["available"])
-    return {"tools": cat, "online": online, "total": len(cat)}
+    return {"tools": cat, "online": online, "total": len(cat),
+            "profiles": {k: list(v) for k, v in registry.PROFILE_PIPELINE.items()}}
 
 
 # ----- projects -----
@@ -120,7 +114,7 @@ def create_scan(body: ScanIn):
 
     try:
         target = normalize_target(body.target)
-        enforce_scope(target, _allowlist())
+        enforce_scope(target, current_allowlist())
     except ValueError as exc:
         raise HTTPException(400, str(exc)) from exc
 

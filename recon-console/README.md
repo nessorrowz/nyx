@@ -9,9 +9,10 @@ in-scope confirmation, enforced server-side.
 
 This is a working **foundation / vertical slice**, not a finished product: the
 full architecture is in place (async job queue, plugin system, host-centric DB,
-web UI) with nmap fully wired and three enrichment plugins (httpx, wafw00f,
-testssl.sh) demonstrating conditional dispatch. Extending it is a matter of
-adding plugins.
+web UI) with a real recon pipeline wired end to end - subfinder and dnsx for
+hostnames, naabu then nmap for discovery and service versioning, and httpx,
+wafw00f, tlsx, testssl.sh and katana for web/TLS/crawl enrichment. Extending it
+is a matter of adding plugins.
 
 ## Run it
 
@@ -22,16 +23,22 @@ pip install -r requirements.txt    # fastapi, uvicorn, sqlmodel
 ./run.sh                            # or: uvicorn app.main:app --port 8777
 ```
 
+On Windows use the launchers in `recon-console/`: `.\run.ps1` (PowerShell) or
+`run.cmd` (cmd.exe). They create `.venv` on first run and put the tool folders
+under `%USERPROFILE%\tools\<tool>` on PATH. Do **not** add `--reload` on Windows:
+uvicorn then selects the Selector event loop, where `asyncio.create_subprocess_exec`
+raises `NotImplementedError` and every tool step fails.
+
 Open http://127.0.0.1:8777. It binds to loopback by default — keep it there, or
 put it behind a VPN/SSH tunnel and real auth before exposing it.
 
-To light up the other modules, put their binaries on PATH:
-`httpx` (ProjectDiscovery), `wafw00f`, and `testssl.sh`. The Tool Management
-screen shows what's detected; missing tools are skipped gracefully, not errored.
+To light up the other modules, put their binaries on PATH: the ProjectDiscovery
+single-file Go tools (`httpx`, `subfinder`, `dnsx`, `naabu`, `tlsx`, `katana`),
+`wafw00f`, and `testssl.sh`. The Tool Management screen shows what's detected;
+missing tools are skipped gracefully, not errored.
 A tool whose name collides with an unrelated binary (plain `httpx` is also a Python
 HTTP client) is verified by its version banner, so it is reported as not installed
 rather than silently doing nothing. Set `version_marker` on such a plugin.
-
 Smoke test without the UI: `python selftest.py` runs the real pipeline against
 `127.0.0.1` and prints the result (it needs nmap on PATH and exits non-zero if the
 pipeline produced nothing).
@@ -64,15 +71,45 @@ app/
   db.py                SQLite via SQLModel
   models.py            Project / ScanJob / Asset / Service / Finding
   jobs.py              async queue + background worker + pipeline
+  validation.py        target validation + scope allowlist
   plugins/
     base.py            Plugin contract + common data schema
     registry.py        tool catalog, availability, pipeline selection
+    targets.py         scope-filtered discovered hosts (shared by naabu/nmap)
+    web.py             shared web-port heuristic + URL host extraction
+    tls.py             shared TLS-port heuristic
+    subfinder_plugin.py  subdomain enumeration (domain targets)
+    dnsx_plugin.py     resolve hostnames -> assets
+    naabu_plugin.py    fast port discovery (live-host front-end for nmap)
     nmap_plugin.py     discovery + service/version detection (XML parse)
     httpx_plugin.py    web probe  (runs only on hosts with web ports)
     wafw00f_plugin.py  WAF detection (runs only on hosts with web ports)
+    tlsx_plugin.py     TLS certificate harvesting (runs only on TLS services)
     testssl_plugin.py  TLS checks (runs only on TLS services)
+    katana_plugin.py   web endpoint crawling (runs only on web endpoints)
 static/index.html      the console UI (one file, no build step)
+tests/test_core.py     unit tests: no tools, no network
 ```
+
+### Pipeline and profiles
+
+`registry.PROFILE_PIPELINE` decides what a full assessment runs:
+
+- **discovery** - subfinder -> dnsx -> naabu -> nmap
+- **standard** - the above plus httpx -> wafw00f -> tlsx -> testssl.sh -> katana
+- **extended** - same list; nmap adds `-sC` and (best-effort) `-O`
+
+Discovery plugins lead and feed forward. subfinder emits unresolved hostnames on
+the hostnames channel (domain targets only); dnsx resolves them into assets;
+naabu connect-scans the top ports of the target plus any resolved hosts, so
+nmap skips dead hosts in a CIDR and only runs its slow `-sV` pass on live ones;
+the web/TLS/crawl plugins then dispatch on the services nmap (or naabu) found.
+Discovered hosts outside the `RECON_SCOPE` allowlist are never added as targets.
+
+The UI reads the profile lists from `GET /api/tools`, so adding a tool to a
+profile needs no UI change. A missing binary is skipped, a failing tool fails
+its step only, and every plugin is also selectable individually in Single/Custom
+mode.
 
 Each UI screen maps to a table and an endpoint:
 
@@ -113,9 +150,10 @@ ICMP-filtered internal hosts aren't skipped.
    real work of an orchestrator and the thing that makes "one run, combined
    results" possible.
 
-3. **Conditional dispatch.** nmap runs first; its results feed forward so web/TLS
-   plugins only fire on hosts that actually expose those services. The pipeline
-   is a small DAG, not a fixed list.
+3. **Conditional dispatch.** Discovery plugins lead and feed forward
+   (`ctx.assets` and `ctx.hostnames`); web/TLS/crawl plugins only fire on hosts
+   that actually expose those services. The pipeline is a small DAG, not a fixed
+   list.
 
 ## Add a tool (the extension seam)
 
@@ -136,7 +174,15 @@ class MyToolPlugin(Plugin):
         return PluginResult(findings=[...])
 ```
 
-No changes needed to the pipeline, DB, API, or UI.
+No changes needed to the pipeline, DB, API, or UI. A tool that discovers
+hostnames without resolving them can return `PluginResult(hostnames=[...])`;
+the next plugin sees them in `ctx.hostnames` (this is how subfinder and dnsx
+are split). A tool that only touches files/commands of its own needs nothing
+else.
+
+**Scope of discovered hosts.** IPs found by earlier plugins (resolved
+subdomains, naabu live hosts) are only probed if they pass the scope allowlist
+(or if no allowlist is set); `plugins/targets.py` holds that rule.
 
 ## For internal network pentest (your use case)
 

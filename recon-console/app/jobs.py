@@ -119,6 +119,7 @@ async def _run_job(job_id: int) -> None:
             try:
                 result = await plugin.run(ctx)
                 ctx.assets.extend(result.assets)      # feed forward for dispatch
+                ctx.hostnames.extend(result.hostnames)
                 _persist(job_id, result)
             except Exception as exc:  # a failing tool fails its step, not the job
                 failed.append(plugin.name)
@@ -146,6 +147,8 @@ def _persist(job_id: int, result) -> None:
                     asset.hostname = a.hostname
                 if a.os_guess and not asset.os_guess:
                     asset.os_guess = a.os_guess
+                if asset.status != "up" and a.status == "up":
+                    asset.status = "up"
                 s.add(asset)
                 s.commit()
                 s.refresh(asset)
@@ -164,6 +167,16 @@ def _persist(job_id: int, result) -> None:
                     )
                 ).first()
                 if dup:
+                    # A fast port-only pass (naabu) runs before nmap; fold the
+                    # richer service details into the existing row instead of
+                    # dropping them.
+                    if svc.name and not dup.name:
+                        dup.name = svc.name
+                    if svc.product and not dup.product:
+                        dup.product = svc.product
+                    if svc.version and not dup.version:
+                        dup.version = svc.version
+                    s.add(dup)
                     continue
                 s.add(Service(
                     asset_id=asset.id, port=svc.port, protocol=svc.protocol,

@@ -204,7 +204,7 @@ const api = (p, o) => fetch(p, o).then(r => r.json());
 const esc = s => String(s ?? '').replace(/[&<>"']/g,
   c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
 const MODE_LABEL = {full:"Full network assessment", custom:"Custom scan", single:"Single tool scan"};
-let TOOLS = [], lastJobId = null, pollTimer = null;
+let TOOLS = [], PROFILES = {}, lastJobId = null, pollTimer = null;
 
 // ---- navigation ----
 document.querySelectorAll('.nav-item').forEach(b => b.onclick = () => show(b.dataset.view));
@@ -245,11 +245,7 @@ function selectedModules() {
   return [...document.querySelectorAll('input[name=module]:checked')].map(i => i.value);
 }
 function summaryModules() {
-  if (mode() === 'full') {
-    const p = profile();
-    if (p === 'discovery') return ['nmap'];
-    return ['nmap','httpx','wafw00f','testssl.sh'];
-  }
+  if (mode() === 'full') return PROFILES[profile()] || [];
   return selectedModules();
 }
 function updateSummary() {
@@ -512,7 +508,7 @@ $('#findingJobSel').onchange = e => renderFindingsForJob(+e.target.value);
 
 // ---- tools ----
 async function loadTools() {
-  const d = await api('/api/tools'); TOOLS = d.tools;
+  const d = await api('/api/tools'); TOOLS = d.tools; PROFILES = d.profiles || {};
   $('#toolStatus').textContent = `Tools ${d.online}/${d.total} online`;
 }
 function renderTools() {
