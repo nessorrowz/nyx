@@ -15,6 +15,7 @@ from .wafw00f_plugin import Wafw00fPlugin
 from .tlsx_plugin import TlsxPlugin
 from .testssl_plugin import TestsslPlugin
 from .katana_plugin import KatanaPlugin
+from .nuclei_plugin import NucleiPlugin
 
 PLUGINS: list[Plugin] = [
     SubfinderPlugin(),
@@ -26,6 +27,7 @@ PLUGINS: list[Plugin] = [
     TlsxPlugin(),
     TestsslPlugin(),
     KatanaPlugin(),
+    NucleiPlugin(),
 ]
 
 BY_NAME = {p.name: p for p in PLUGINS}
@@ -37,9 +39,9 @@ BY_NAME = {p.name: p for p in PLUGINS}
 PROFILE_PIPELINE = {
     "discovery": ["subfinder", "dnsx", "naabu", "nmap"],
     "standard":  ["subfinder", "dnsx", "naabu", "nmap", "httpx", "wafw00f",
-                  "tlsx", "testssl.sh", "katana"],
+                  "tlsx", "testssl.sh", "katana", "nuclei"],
     "extended":  ["subfinder", "dnsx", "naabu", "nmap", "httpx", "wafw00f",
-                  "tlsx", "testssl.sh", "katana"],
+                  "tlsx", "testssl.sh", "katana", "nuclei"],
 }
 
 

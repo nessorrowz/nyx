@@ -14,9 +14,10 @@ if (-not (Test-Path $venv)) {
 }
 
 # Each tool lives in its own folder under %USERPROFILE%\tools (httpx,
-# subfinder, dnsx, naabu, tlsx, katana); put all of them ahead of the conda
+# Each tool lives in its own folder under %USERPROFILE%\tools (httpx,
+# subfinder, dnsx, naabu, tlsx, katana, nuclei); put all of them ahead of the conda
 # httpx that shadows it by default.
-$toolDirs = "httpx", "subfinder", "dnsx", "naabu", "tlsx", "katana" |
+$toolDirs = "httpx", "subfinder", "dnsx", "naabu", "tlsx", "katana", "nuclei" |
     ForEach-Object { Join-Path $env:USERPROFILE "tools\$_" }
 $env:PATH = (($toolDirs + (Join-Path $venv "Scripts")) -join ";") + ";" + $env:PATH
 

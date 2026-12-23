@@ -9,7 +9,7 @@ if not exist ".venv" (
     ".venv\Scripts\python.exe" -m pip install -r requirements.txt
 )
 
-for %%T in (httpx subfinder dnsx naabu tlsx katana) do set "PATH=%USERPROFILE%\tools\%%T;%PATH%"
+for %%T in (httpx subfinder dnsx naabu tlsx katana nuclei) do set "PATH=%USERPROFILE%\tools\%%T;%PATH%"
 set "PATH=%CD%\.venv\Scripts;%PATH%"
 
 where nmap >nul 2>nul || (

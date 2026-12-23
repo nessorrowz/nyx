@@ -11,8 +11,9 @@ This is a working **foundation / vertical slice**, not a finished product: the
 full architecture is in place (async job queue, plugin system, host-centric DB,
 web UI) with a real recon pipeline wired end to end - subfinder and dnsx for
 hostnames, naabu then nmap for discovery and service versioning, and httpx,
-wafw00f, tlsx, testssl.sh and katana for web/TLS/crawl enrichment. Extending it
-is a matter of adding plugins.
+wafw00f, tlsx, testssl.sh and katana for web/TLS/crawl enrichment, and nuclei
+for template-based vulnerability (CVE/misconfig) identification. Extending it is
+a matter of adding plugins.
 
 ## Run it
 
@@ -33,9 +34,10 @@ Open http://127.0.0.1:8777. It binds to loopback by default — keep it there, o
 put it behind a VPN/SSH tunnel and real auth before exposing it.
 
 To light up the other modules, put their binaries on PATH: the ProjectDiscovery
-single-file Go tools (`httpx`, `subfinder`, `dnsx`, `naabu`, `tlsx`, `katana`),
-`wafw00f`, and `testssl.sh`. The Tool Management screen shows what's detected;
-missing tools are skipped gracefully, not errored.
+single-file Go tools (`httpx`, `subfinder`, `dnsx`, `naabu`, `tlsx`, `katana`,
+`nuclei`), `wafw00f`, and `testssl.sh`. The Tool Management screen shows what's
+detected; missing tools are skipped gracefully, not errored. nuclei also needs
+its template set installed once (`nuclei -update-templates` -> `~/nuclei-templates`).
 A tool whose name collides with an unrelated binary (plain `httpx` is also a Python
 HTTP client) is verified by its version banner, so it is reported as not installed
 rather than silently doing nothing. Set `version_marker` on such a plugin.
@@ -87,6 +89,7 @@ app/
     tlsx_plugin.py     TLS certificate harvesting (runs only on TLS services)
     testssl_plugin.py  TLS checks (runs only on TLS services)
     katana_plugin.py   web endpoint crawling (runs only on web endpoints)
+    nuclei_plugin.py   template-based vulnerability detection (CVE/misconfig)
 static/index.html      the console UI (one file, no build step)
 tests/test_core.py     unit tests: no tools, no network
 ```
@@ -96,7 +99,7 @@ tests/test_core.py     unit tests: no tools, no network
 `registry.PROFILE_PIPELINE` decides what a full assessment runs:
 
 - **discovery** - subfinder -> dnsx -> naabu -> nmap
-- **standard** - the above plus httpx -> wafw00f -> tlsx -> testssl.sh -> katana
+- **standard** - the above plus httpx -> wafw00f -> tlsx -> testssl.sh -> katana -> nuclei
 - **extended** - same list; nmap adds `-sC` and (best-effort) `-O`
 
 Discovery plugins lead and feed forward. subfinder emits unresolved hostnames on
@@ -110,6 +113,30 @@ The UI reads the profile lists from `GET /api/tools`, so adding a tool to a
 profile needs no UI change. A missing binary is skipped, a failing tool fails
 its step only, and every plugin is also selectable individually in Single/Custom
 mode.
+
+**nuclei stage.** Runs last, in two passes, and reports template matches with the
+template's own severity (info-severity templates are filtered out at the CLI, so
+results are CVE/misconfig signal rather than tech fingerprints):
+
+- **web pass** - the default template set against the live web endpoints, with
+  `-etags dos,fuzz` so DoS/fuzz templates never run against a target.
+- **network pass** - the `network` template subset against discovered non-web TCP
+  services (`host:port`), so SMB/RDP/database CVEs are checked too.
+- **custom pass** - only when `RECON_NUCLEI_TEMPLATES` is set: those templates in
+  their own invocation (never mixed into the default set, which would pull in
+  cloud/code/headless templates and make the scan many times slower).
+
+Each unique (template, matched-at) becomes one finding whose detail carries the
+matched URL/service, CVE id, description, extracted results and first reference.
+The default template set is large (about 7.6k low+ templates): expect several minutes
+per web endpoint, more on a loaded machine.
+Templates must be installed once with `nuclei -update-templates`; if they are
+missing the step logs that hint and returns cleanly.
+
+| Env var                   | Effect |
+|---------------------------|--------|
+| `RECON_NUCLEI_OAST=1`     | Enable interactsh for OAST templates (default off: no callbacks leave the engagement network). Lab/HTB targets only. |
+| `RECON_NUCLEI_TEMPLATES`  | Extra template files/dirs (path list, `;` on Windows, `:` on Unix) run in their own pass against the web endpoints (or the discovered services when there are no web endpoints). |
 
 Each UI screen maps to a table and an endpoint:
 

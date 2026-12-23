@@ -357,7 +357,229 @@ class RegistryTest(unittest.TestCase):
     def test_standard_pipeline_runs_web_plugins_after_nmap(self):
         names = [p.name for p in registry.select("full", "standard", [])]
         self.assertEqual(names, ["subfinder", "dnsx", "naabu", "nmap", "httpx",
-                                 "wafw00f", "tlsx", "testssl.sh", "katana"])
+                                 "wafw00f", "tlsx", "testssl.sh", "katana", "nuclei"])
+
+
+class NucleiTest(unittest.TestCase):
+    def _ctx(self, services=None, ip="10.0.0.5"):
+        if services is None:
+            services = [ServiceData(port=80, name="http")]
+        return PluginContext(target=ip, profile="standard",
+                             workdir=tempfile.mkdtemp(),
+                             assets=[AssetData(ip=ip, services=services)])
+
+    def _patch_env(self, **env):
+        keys = ("RECON_NUCLEI_OAST", "RECON_NUCLEI_TEMPLATES")
+        old = {k: os.environ.get(k) for k in keys}
+        for k in keys:
+            os.environ.pop(k, None)
+        os.environ.update(env)
+
+        def restore():
+            for k in keys:
+                if old[k] is None:
+                    os.environ.pop(k, None)
+                else:
+                    os.environ[k] = old[k]
+        self.addCleanup(restore)
+
+    def test_runs_with_web_or_network_services(self):
+        from app.plugins.nuclei_plugin import NucleiPlugin
+        plugin = NucleiPlugin()
+        self.assertTrue(plugin.should_run(self._ctx()))
+        self.assertTrue(plugin.should_run(self._ctx([ServiceData(port=445, name="microsoft-ds")])))
+        empty = PluginContext(target="10.0.0.5", profile="standard", workdir=tempfile.mkdtemp())
+        self.assertFalse(plugin.should_run(empty))
+
+    def test_web_pass_flags_and_parse(self):
+        from app.plugins.nuclei_plugin import NucleiPlugin
+        self._patch_env()
+        plugin = NucleiPlugin()
+        cmds = []
+
+        async def fake_exec(*cmd, timeout=900):
+            cmds.append(list(cmd))
+            return 0, "\n".join([
+                json.dumps({"template-id": "CVE-2021-41773",
+                            "info": {"name": "Apache 2.4.49 Path Traversal",
+                                     "severity": "high",
+                                     "description": "Path traversal in Apache httpd",
+                                     "reference": ["https://nvd.nist.gov/vuln/detail/CVE-2021-41773"],
+                                     "classification": {"cve-id": ["CVE-2021-41773"]}},
+                            "host": "http://10.0.0.5:80",
+                            "matched-at": "http://10.0.0.5:80/icons/.%2e/etc/passwd",
+                            "extracted-results": ["root:x:0:0"]}),
+                json.dumps({"template-id": "CVE-2021-41773",
+                            "info": {"name": "Apache 2.4.49 Path Traversal", "severity": "high"},
+                            "matched-at": "http://10.0.0.5:80/icons/.%2e/etc/passwd"}),
+                json.dumps({"template-id": "exposed-panel",
+                            "info": {"name": "Admin panel", "severity": "medium"},
+                            "matched-at": "http://10.0.0.5:80/admin"}),
+                json.dumps({"template-id": "weird",
+                            "info": {"name": "Weird severity", "severity": "unknown"},
+                            "matched-at": "http://10.0.0.5:80/x"}),
+                "garbage",
+            ]), ""
+
+        plugin._exec = fake_exec
+        logs = []
+        ctx = self._ctx()
+        ctx.log = logs.append
+        result = asyncio.run(plugin.run(ctx))
+
+        self.assertEqual(len(cmds), 1)      # port 80 is web: no network pass
+        cmd = cmds[0]
+        self.assertIn("-ni", cmd)
+        self.assertIn("-j", cmd)
+        self.assertIn("-duc", cmd)
+        etags = cmd[cmd.index("-etags") + 1]
+        self.assertIn("dos", etags)
+        self.assertIn("fuzz", etags)
+        sev = cmd[cmd.index("-severity") + 1]
+        self.assertNotIn("info", sev)
+        self.assertIn("critical", sev)
+
+        self.assertEqual(len(result.findings), 3)     # duplicate match collapsed
+        first, panel, weird = result.findings
+        self.assertEqual((first.severity, first.source_tool, first.asset_ip),
+                         ("high", "nuclei", "10.0.0.5"))
+        self.assertIn("Apache 2.4.49 Path Traversal", first.title)
+        self.assertIn("CVE-2021-41773", first.title)
+        self.assertIn("cve=CVE-2021-41773", first.detail)
+        self.assertIn("matched=http://10.0.0.5:80/icons", first.detail)
+        self.assertIn("extracted=root:x:0:0", first.detail)
+        self.assertEqual(panel.severity, "medium")
+        self.assertEqual(weird.severity, "info")      # unknown severity clamped
+        self.assertTrue(any("1 high" in ln and "1 medium" in ln for ln in logs))
+
+    def test_oast_opt_in_omits_ni(self):
+        from app.plugins.nuclei_plugin import NucleiPlugin
+        self._patch_env(RECON_NUCLEI_OAST="1")
+        plugin = NucleiPlugin()
+        cmds = []
+
+        async def fake_exec(*cmd, timeout=900):
+            cmds.append(list(cmd))
+            return 0, "", ""
+
+        plugin._exec = fake_exec
+        logs = []
+        ctx = self._ctx()
+        ctx.log = logs.append
+        asyncio.run(plugin.run(ctx))
+        self.assertNotIn("-ni", cmds[0])
+        self.assertTrue(any("interactsh enabled" in ln for ln in logs))
+
+    def test_custom_templates_run_in_their_own_pass(self):
+        from app.plugins.nuclei_plugin import NucleiPlugin
+        self._patch_env(RECON_NUCLEI_TEMPLATES=os.pathsep.join(["/tmp/tpl-a", "/tmp/tpl-b"]))
+        plugin = NucleiPlugin()
+        cmds = []
+
+        async def fake_exec(*cmd, timeout=900):
+            cmds.append(list(cmd))
+            if "-t" in cmd:
+                return 0, json.dumps({
+                    "template-id": "custom-check",
+                    "info": {"name": "Custom check", "severity": "high"},
+                    "matched-at": "http://10.0.0.5:80/custom"}), ""
+            return 0, "", ""
+
+        plugin._exec = fake_exec
+        result = asyncio.run(plugin.run(self._ctx()))
+        self.assertEqual(len(cmds), 2)
+        self.assertNotIn("-t", cmds[0])            # default pass untouched
+        t_values = [cmds[1][i + 1] for i, part in enumerate(cmds[1]) if part == "-t"]
+        self.assertEqual(t_values, ["/tmp/tpl-a", "/tmp/tpl-b"])
+        self.assertEqual([f.title for f in result.findings], ["Custom check [custom-check]"])
+
+
+    def test_network_pass_runs_for_non_web_services(self):
+        import app.plugins.nuclei_plugin as nu
+        self._patch_env()
+        root = tempfile.mkdtemp()
+        os.makedirs(os.path.join(root, "network"))
+        old_dir = nu.DEFAULT_TEMPLATES_DIR
+        nu.DEFAULT_TEMPLATES_DIR = root
+        self.addCleanup(setattr, nu, "DEFAULT_TEMPLATES_DIR", old_dir)
+        plugin = nu.NucleiPlugin()
+        cmds, lists = [], []
+
+        async def fake_exec(*cmd, timeout=900):
+            cmds.append(list(cmd))
+            list_path = cmd[cmd.index("-l") + 1]
+            with open(list_path, encoding="utf-8") as fh:
+                lists.append(fh.read().split())
+            if "-t" in cmd:
+                return 0, json.dumps({
+                    "template-id": "CVE-2001-1473",
+                    "info": {"name": "SSH daemon overflow", "severity": "high",
+                             "classification": {"cve-id": ["CVE-2001-1473"]}},
+                    "matched-at": "10.0.0.5:22"}), ""
+            return 0, json.dumps({
+                "template-id": "exposed-panel",
+                "info": {"name": "Admin panel", "severity": "medium"},
+                "matched-at": "http://10.0.0.5:80/admin"}), ""
+
+        plugin._exec = fake_exec
+        ctx = self._ctx([ServiceData(port=80, name="http"),
+                         ServiceData(port=22, name="ssh"),
+                         ServiceData(port=445, name="microsoft-ds"),
+                         ServiceData(port=53, name="domain", protocol="udp")])
+        result = asyncio.run(plugin.run(ctx))
+
+        self.assertEqual(len(cmds), 2)
+        self.assertEqual(lists[0], ["http://10.0.0.5:80"])
+        self.assertEqual(lists[1], ["10.0.0.5:22", "10.0.0.5:445"])
+        net_cmd = cmds[1]
+        self.assertEqual(net_cmd[net_cmd.index("-t") + 1], os.path.join(root, "network"))
+        self.assertEqual(len(result.findings), 2)
+        by_title = {f.title: f for f in result.findings}
+        ssh = by_title["SSH daemon overflow [CVE-2001-1473]"]
+        self.assertEqual((ssh.severity, ssh.asset_ip), ("high", "10.0.0.5"))
+        self.assertIn("cve=CVE-2001-1473", ssh.detail)
+
+    def test_caps_findings(self):
+        import app.plugins.nuclei_plugin as nu
+        self._patch_env()
+        old = nu.MAX_FINDINGS
+        nu.MAX_FINDINGS = 1
+        try:
+            plugin = nu.NucleiPlugin()
+
+            async def fake_exec(*cmd, timeout=900):
+                return 0, "\n".join(
+                    json.dumps({"template-id": f"t{i}",
+                                "info": {"name": f"T{i}", "severity": "low"},
+                                "matched-at": f"http://10.0.0.5:80/{i}"})
+                    for i in range(4)), ""
+
+            plugin._exec = fake_exec
+            result = asyncio.run(plugin.run(self._ctx()))
+        finally:
+            nu.MAX_FINDINGS = old
+        self.assertEqual(len(result.findings), 2)     # 1 kept + truncation note
+        self.assertIn("truncated", result.findings[-1].title.lower())
+
+    def test_missing_templates_logs_install_hint(self):
+        from app.plugins.nuclei_plugin import NucleiPlugin
+        self._patch_env()
+        plugin = NucleiPlugin()
+        called = {}
+
+        async def fake_exec(*cmd, timeout=900):
+            called["ran"] = True
+            return 1, "", "[FTL] Could not run nuclei: no templates provided for scan\n"
+
+        plugin._exec = fake_exec
+        logs = []
+        ctx = self._ctx()
+        ctx.log = logs.append
+        result = asyncio.run(plugin.run(ctx))
+        self.assertTrue(called.get("ran"))
+        self.assertEqual(result.findings, [])
+        self.assertTrue(any("update-templates" in ln for ln in logs))
+
 
 class ScanGateTest(unittest.TestCase):
     """The gates live in create_scan, not only in the UI."""

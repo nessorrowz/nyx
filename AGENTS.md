@@ -58,11 +58,11 @@ cd recon-console
 pip install -r requirements.txt        # nmap must be on PATH
 ./run.sh                               # Linux -> http://127.0.0.1:8777 (--reload)
 python selftest.py                     # real pipeline against 127.0.0.1, no server
-python -m unittest discover -s tests   # 49 core tests, no tools or network needed
+python -m unittest discover -s tests   # 56 core tests, no tools or network needed
 ```
 
 On Windows use `recon-console/run.ps1` (PowerShell) or `run.cmd`: they create
-`.venv`, add `%USERPROFILE%\tools\<tool>` for httpx/subfinder/dnsx/naabu/tlsx/katana,
+`.venv`, add `%USERPROFILE%\tools\<tool>` for httpx/subfinder/dnsx/naabu/tlsx/katana/nuclei,
 and start uvicorn without `--reload` (with `--reload`, uvicorn selects the Selector
 event loop on Windows and `create_subprocess_exec` raises `NotImplementedError`,
 failing every tool step).
@@ -93,7 +93,7 @@ Hard rules that fall out of the above:
 
 - **Discovery tools lead** the pipeline order: subfinder -> dnsx (hostnames,
   domain targets only) -> naabu (fast connect port sweep -> live hosts) -> nmap
-  (deep -sV on the live hosts or target) -> httpx/wafw00f/tlsx/testssl.sh/katana.
+  (deep -sV on the live hosts or target) -> httpx/wafw00f/tlsx/testssl.sh/katana/nuclei.
   Later plugins dispatch on `ctx.assets` services; never reorder enrichment ahead
   of discovery.
 - **Order is catalog order**, not user selection order (`registry.select`
@@ -117,8 +117,10 @@ Hard rules that fall out of the above:
   `current_allowlist()` via `plugins/targets.py:discovered_hosts`; IPs and domains
   follow the same entry rules as the target gate.
 - **Tool binaries.** ProjectDiscovery tools (`httpx`, `subfinder`, `dnsx`,
-  `naabu`, `tlsx`, `katana`) are single executables under `%USERPROFILE%\tools\<tool>`
-  on this machine; wafw00f is installed in `recon-console/.venv/Scripts`.
+  `naabu`, `tlsx`, `katana`, `nuclei`) are single executables under
+  `%USERPROFILE%\tools\<tool>` on this machine; wafw00f is installed in
+  `recon-console/.venv/Scripts`. nuclei also needs its templates once:
+  `nuclei -update-templates` (lands in `~/nuclei-templates`).
 
 ## Conventions
 
@@ -134,9 +136,9 @@ Hard rules that fall out of the above:
 ## Status and next work
 
 M0 (foundation) is done and verified: async jobs, plugin system, DB, UI, SSE
-live log, scope gate + `RECON_SCOPE` allowlist, and a 9-tool pipeline (subfinder,
-dnsx, naabu, nmap, httpx, wafw00f, tlsx, testssl.sh, katana; testssl.sh is
-unavailable on Windows by design). 49 unit tests cover parsing, persistence,
+live log, scope gate + `RECON_SCOPE` allowlist, and a 10-tool pipeline (subfinder,
+dnsx, naabu, nmap, httpx, wafw00f, tlsx, testssl.sh, katana, nuclei; testssl.sh
+is unavailable on Windows by design). 56 unit tests cover parsing, persistence,
 dispatch, gates and plugin contracts; the pipeline was verified live on a real
 target.
 
@@ -176,4 +178,17 @@ Suggested order for M1 (from `PROJECT_STATE.md`):
   truncation finding, and `dnsx -auto-wildcard` drops wildcard answers so only
   real resolved names become assets.
 - **naabu and nmap both emit assets for one host** now; `web_endpoints()` and
-  `tls_targets()` dedupe so httpx/wafw00f/tlsx/testssl/katana do not double-probe.
+  `tls_targets()` dedupe so httpx/wafw00f/tlsx/testssl/katana/nuclei do not double-probe.
+- **nuclei needs templates** (`~/nuclei-templates`); without them it exits rc 1
+  with "no templates provided for scan", which `NucleiPlugin` logs with the
+  install hint instead of failing the step. Two passes: web endpoints with the
+  default set, then non-web TCP services with `-t <templates>/network`. Always
+  `-duc`, `-severity low,medium,high,critical` (info is noise) and
+  `-etags dos,fuzz` (no DoS/fuzz templates). `-ni` (no interactsh, OAST skipped)
+  is the default; `RECON_NUCLEI_OAST=1` enables interactsh (lab only).
+  `RECON_NUCLEI_TEMPLATES` (os.pathsep list) runs custom templates in their own
+  pass against web endpoints (or services if no web endpoints) - do NOT pass the
+  whole `~/nuclei-templates` root as `-t`, that pulls in cloud/code/headless/file
+  templates and makes a scan many times slower. The full default set (~7.6k low+
+  templates) takes several minutes per web endpoint, CPU-bound on template
+  loading; raising `-c`/`-rl` did not make it faster. `is_available()` checks the binary only, not the templates.
